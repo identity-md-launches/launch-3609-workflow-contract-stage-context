@@ -6,5 +6,5 @@
       "constructorArgs": []
     }
   ],
-  "notes": "Changeme is the single immutable ERC-721 (name changeme, symbol CHANGE, uncapped, no owner, proxy, pause, fee or royalty). Its constructor takes no arguments. Anyone contributes a 1-140 character wish with at least 0.1 IMD and receives one CHANGE receipt; funded batches pay the Intake (0xa43e6F75ee006411F79Ac1C84120606C2330DE82) in IMD (0xD34a99Bc0f67aE1bbd63C660e6d0b0dd03E263B7), both constants in the source, to rebuild the site. No token, pool, owner, ETH funding or initialization call."
+  "notes": "Changeme is the single immutable ERC-721 (name changeme, symbol CHANGE, uncapped, no owner, proxy, pause, fee or royalty). Its constructor takes no arguments. Anyone contributes a 1-140 character wish with at least 0.1 IMD and receives one CHANGE receipt; funded batches pay the Intake (0xa43e6F75ee006411F79Ac1C84120606C2330DE82) in IMD (0xD34a99Bc0f67aE1bbd63C660e6d0b0dd03E263B7), both constants in the source, to rebuild the site. The accepted source includes the two review fixes in src/Changeme.sol (batch-r1: contributeTo binds a contribution to the round the payer saw; recovery-r4: a late-proven success no longer becomes the parent again); neither changes the constructor, and the runtime is 24,457 bytes, under the EIP-170 limit. No token, pool, owner, ETH funding or initialization call."
 }
