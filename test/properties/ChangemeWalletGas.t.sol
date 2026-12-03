@@ -39,6 +39,28 @@ contract ChangemeWalletGasTest is LifecycleFixture {
         order(OPEN, PRICE);
     }
 
+    function testWalletGasBoundContributionLeavingAWishOut() public {
+        contribute(ALICE, "first wish", MIN, false);
+        uint256[] memory omit = new uint256[](1);
+        omit[0] = 1;
+        bytes memory data = abi.encodeCall(site.contributeTo, ("second wish", PRICE, PRICE, 1, 1, omit));
+        probe.check(BOB, address(site), data);
+        vm.prank(BOB);
+        (uint256 tokenId, bool sent) = site.contributeTo("second wish", PRICE, PRICE, 1, 1, omit);
+        require(tokenId == 2 && sent, "bound contribution not sent");
+        order(OPEN, PRICE);
+    }
+
+    function testWalletGasBoundContributionJoiningABatch() public {
+        contribute(ALICE, "first wish", MIN, false);
+        bytes memory data = abi.encodeCall(site.contributeTo, ("second wish", MIN, PRICE, 1, 1, new uint256[](0)));
+        probe.check(BOB, address(site), data);
+        vm.prank(BOB);
+        (uint256 tokenId, bool sent) = site.contributeTo("second wish", MIN, PRICE, 1, 1, new uint256[](0));
+        require(tokenId == 2 && !sent && site.availableFunding(1) == 2 * MIN, "bound join");
+        account();
+    }
+
     function testWalletGasDispatchAfterPriceDrop() public {
         contribute(BOB, "more sky", MIN, false);
         intake.setPrice(OPEN, address(imd), MIN);

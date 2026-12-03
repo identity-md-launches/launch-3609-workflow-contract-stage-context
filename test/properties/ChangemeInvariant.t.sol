@@ -16,6 +16,7 @@ contract ChangemeHandler is LifecycleFixture {
         uint256 deadline;
         bool refunded;
         bool cancelled;
+        bool omitted;
     }
 
     struct Build {
@@ -38,13 +39,18 @@ contract ChangemeHandler is LifecycleFixture {
         Prove,
         AdvanceTime,
         Retry,
-        Skip
+        Skip,
+        ContributeTo
     }
 
     address[3] private actors = [ALICE, BOB, SPONSOR];
     mapping(address => uint256) private wallet;
     mapping(address => uint256) private nfts;
+    // Spendable credit of a batch: its live (not cancelled) wishes. Credit of a wish a whole-quote
+    // payer left out (batch-r1) is still owed to its payer but is kept apart in omittedCredit.
     mapping(uint256 => uint256) private roundCredit;
+    mapping(uint256 => uint256) private omittedCredit;
+    uint256 private omissions;
     Receipt[] private receipts;
     Build[] private builds;
     uint256 private deposits;
@@ -72,7 +78,9 @@ contract ChangemeHandler is LifecycleFixture {
 
     // Only this selector is targeted. Keep a failure visible to the invariant even
     // when Foundry is configured to discard handler reverts.
-    function step(Action action, uint96 who, uint96 seed) external {
+    function step(uint8 choice, uint96 who, uint96 seed) external {
+        // A raw enum argument out of range would revert in decoding and only count as a discard.
+        Action action = Action(choice % (uint8(type(Action).max) + 1));
         try this.perform(action, actors[who % 3], seed) {}
         catch (bytes memory reason) {
             failed = true;
@@ -109,6 +117,8 @@ contract ChangemeHandler is LifecycleFixture {
             vm.warp(block.timestamp + 1 + seed % (2 days));
         } else if (action == Action.Retry) {
             _retry(actor);
+        } else if (action == Action.ContributeTo) {
+            _addBound(actor, seed);
         } else {
             _skip();
         }
@@ -117,8 +127,93 @@ contract ChangemeHandler is LifecycleFixture {
     function _add(address payer, uint256 amount) private {
         uint256 roundId = site.openRound();
         vm.prank(payer);
-        (uint256 id, bool sent) = site.contribute("paint the sky", amount, type(uint256).max);
-        receipts.push(Receipt(payer, payer, amount, roundId, block.timestamp + 1 days, false, false));
+        (uint256 id, bool sent) = site.contribute(_wishText(receipts.length + 1), amount, type(uint256).max);
+        _minted(payer, amount, roundId, id, sent);
+    }
+
+    /// @dev The bound entry point (batch-r1). One in five calls binds a stale receipt count and must
+    /// be refused whole. Otherwise it may leave live wishes of the open round out, which is allowed
+    /// only when the payment alone reaches the admission quote.
+    function _addBound(address payer, uint96 seed) private {
+        uint256 roundId = site.openRound();
+        Changeme.Round memory r = site.round(roundId);
+        string memory wish = _wishText(receipts.length + 1);
+        if (seed % 5 == 0) {
+            vm.prank(payer);
+            _refused(
+                abi.encodeCall(
+                    site.contributeTo,
+                    (wish, MIN, type(uint256).max, roundId, r.wishCount + 1 + seed % 3, new uint256[](0))
+                ),
+                abi.encodeWithSelector(Changeme.BatchChanged.selector)
+            );
+            return;
+        }
+        uint256 quote = _admissionQuote();
+        uint256 amount = (seed >> 4) % 2 == 0 ? MIN + (seed >> 8) % (0.7 ether) : (quote < MIN ? MIN : quote);
+        uint256[] memory omit = new uint256[](r.wishCount);
+        uint256 n;
+        for (uint256 i; i < r.wishCount; ++i) {
+            uint256 id = r.firstToken + i;
+            if (!receipts[id - 1].cancelled && (seed >> (40 + i % 50)) & 1 == 1) omit[n++] = id;
+        }
+        assembly ("memory-safe") {
+            mstore(omit, n)
+        }
+        if (n != 0 && amount < quote) {
+            vm.prank(payer);
+            _refused(
+                abi.encodeCall(site.contributeTo, (wish, amount, type(uint256).max, roundId, r.wishCount, omit)),
+                abi.encodeWithSelector(Changeme.OmitNeedsFullPrice.selector)
+            );
+            return;
+        }
+        vm.prank(payer);
+        (uint256 tokenId, bool sent) = site.contributeTo(wish, amount, type(uint256).max, roundId, r.wishCount, omit);
+        for (uint256 i; i < n; ++i) {
+            Receipt storage o = receipts[omit[i] - 1];
+            uint256 credit = site.unspentContribution(omit[i]);
+            require(credit == o.paid, "credit of a wish left out was spent");
+            o.cancelled = true;
+            o.omitted = true;
+            roundCredit[roundId] -= credit;
+            omittedCredit[roundId] += credit;
+            ++omissions;
+        }
+        _minted(payer, amount, roundId, tokenId, sent);
+    }
+
+    /// @dev The documented admission quote: open while no head exists, continue after one; before the
+    /// first version an unknown head needs the larger of both.
+    function _admissionQuote() private view returns (uint256 quote) {
+        (Changeme.HeadMode mode,) = site.head();
+        uint256 open = intake.priceOf(OPEN, address(imd));
+        uint256 cont = intake.priceOf(CONTINUE, address(imd));
+        quote = mode == Changeme.HeadMode.Open ? open : cont;
+        if (mode == Changeme.HeadMode.Unknown && site.versionCount() == 0 && open > quote) quote = open;
+    }
+
+    /// @dev A distinct, fixed-width wish per receipt, so a request body can be searched for each.
+    function _wishText(uint256 id) private pure returns (string memory) {
+        bytes memory w = bytes("wish 0000x");
+        for (uint256 i; i < 4; ++i) {
+            w[8 - i] = bytes1(uint8(48 + id % 10));
+            id /= 10;
+        }
+        return string(w);
+    }
+
+    function _has(bytes memory body, bytes memory fragment) private pure returns (bool) {
+        for (uint256 i; i + fragment.length <= body.length; ++i) {
+            uint256 j;
+            while (j < fragment.length && body[i + j] == fragment[j]) ++j;
+            if (j == fragment.length) return true;
+        }
+        return false;
+    }
+
+    function _minted(address payer, uint256 amount, uint256 roundId, uint256 id, bool sent) private {
+        receipts.push(Receipt(payer, payer, amount, roundId, block.timestamp + 1 days, false, false, false));
         require(id == receipts.length, "nonsequential mint");
         wallet[payer] -= amount;
         nfts[payer]++;
@@ -139,6 +234,13 @@ contract ChangemeHandler is LifecycleFixture {
         sponsors += topUp;
         if (topUp != 0) wallet[sponsor] -= topUp;
         roundCredit[roundId] -= price - topUp;
+        // The request carries exactly the batch's live wishes: none refunded or left out, none missing.
+        Changeme.Round memory r = site.round(roundId);
+        bytes memory body = intake.lastBody();
+        for (uint256 i; i < r.wishCount; ++i) {
+            uint256 t = r.firstToken + i;
+            require(_has(body, bytes(_wishText(t))) == !receipts[t - 1].cancelled, "request carries the wrong wishes");
+        }
     }
 
     function _transfer(uint256 index, address recipient) private {
@@ -152,36 +254,48 @@ contract ChangemeHandler is LifecycleFixture {
 
     function _requestRefund(uint256 index, address caller) private {
         Receipt storage r = receipts[index];
+        bytes memory expected;
         if (caller != r.payer) {
-            vm.expectRevert(abi.encodeWithSelector(Changeme.NotContributor.selector, index + 1));
+            expected = abi.encodeWithSelector(Changeme.NotContributor.selector, index + 1);
         } else if (block.timestamp < r.deadline) {
-            vm.expectRevert(abi.encodeWithSelector(Changeme.RefundNotReady.selector, index + 1, r.deadline));
+            expected = abi.encodeWithSelector(Changeme.RefundNotReady.selector, index + 1, r.deadline);
         } else {
             _redeem(index);
             return;
         }
         vm.prank(caller);
-        site.refund(index + 1);
+        _refused(abi.encodeCall(site.refund, (index + 1)), expected);
+    }
+
+    /// @dev Not vm.expectRevert: inside a handler a mismatch there reverts the whole step, which the
+    /// invariant runner only counts as a discarded call. Here it is recorded as a failure.
+    function _refused(bytes memory data, bytes memory expected) private {
+        (bool ok, bytes memory err) = address(site).call(data);
+        require(!ok, "call that must be refused succeeded");
+        require(keccak256(err) == keccak256(expected), "call refused for the wrong reason");
     }
 
     function _redeem(uint256 index) private {
         Receipt storage r = receipts[index];
         uint256 outstanding = site.unspentContribution(index + 1);
         if (outstanding == 0) {
-            vm.expectRevert(abi.encodeWithSelector(Changeme.NoCredit.selector, index + 1));
             vm.prank(r.payer);
-            site.refund(index + 1);
+            _refused(
+                abi.encodeCall(site.refund, (index + 1)), abi.encodeWithSelector(Changeme.NoCredit.selector, index + 1)
+            );
             return;
         }
-        bool cancelled = site.round(r.round).state != Changeme.RoundState.Built;
+        bool cancelled = r.cancelled || site.round(r.round).state != Changeme.RoundState.Built;
         vm.prank(r.payer);
         uint256 amount = site.refund(index + 1);
         require(amount == outstanding && !r.refunded, "refund amount or repetition");
+        require(!r.omitted || amount == r.paid, "credit of a wish left out was spent");
         r.refunded = true;
         r.cancelled = cancelled;
         refunds += amount;
         wallet[r.payer] += amount;
-        roundCredit[r.round] -= amount;
+        if (r.omitted) omittedCredit[r.round] -= amount;
+        else roundCredit[r.round] -= amount;
     }
 
     function _topUp(address payer) private {
@@ -229,8 +343,13 @@ contract ChangemeHandler is LifecycleFixture {
         if (builds.length == 0) return;
         Build storage b = builds[seed % builds.length];
         if (b.proven) return;
-        site.proveJobOnly(b.attempt, document(_jobId(b.attempt)));
+        uint256 roundId = site.nextRound();
+        uint256 before = site.attemptCount();
+        // proveJob also sends the next waiting batch when it can; proveJobOnly never does.
+        if ((seed >> 8) % 2 == 0) site.proveJobOnly(b.attempt, document(_jobId(b.attempt)));
+        else site.proveJob(b.attempt, document(_jobId(b.attempt)));
         b.proven = true;
+        if (site.attemptCount() != before) _bookOrder(roundId, address(0), 0);
     }
 
     function _retry(address payer) private {
@@ -276,15 +395,16 @@ contract ChangemeHandler is LifecycleFixture {
             (uint256 credit, uint256 deadline, bool cancelled) = site.creditOf(id);
             require(deadline == r.deadline && cancelled == r.cancelled, "credit terms");
             require(credit <= r.paid && (!r.refunded || credit == 0), "spent or refunded twice");
+            require(!r.omitted || r.refunded || credit == r.paid, "credit of a wish left out was spent");
             ChangeReceipt.Receipt memory original = site.receiptOf(id);
             require(original.contributor == r.payer && site.ownerOf(id) == r.holder, "receipt ownership");
             require(original.round == r.round && original.paid == r.paid, "receipt attribution");
-            same(original.wish, "paint the sky");
+            same(original.wish, _wishText(id));
             remaining[r.round] += credit;
         }
         uint256 owed;
         for (uint256 i = 1; i <= tail; ++i) {
-            require(remaining[i] == roundCredit[i], "credit crossed a batch boundary");
+            require(remaining[i] == roundCredit[i] + omittedCredit[i], "credit crossed a batch boundary");
             uint256 available = site.round(i).state == Changeme.RoundState.Open ? roundCredit[i] : 0;
             require(site.availableFunding(i) == available, "available funding");
             owed += remaining[i];
@@ -349,7 +469,7 @@ contract ChangemeInvariantTest {
     }
 
     /// forge-config: default.invariant.runs = 256
-    /// forge-config: default.invariant.depth = 48
+    /// forge-config: default.invariant.depth = 96
     function invariant_payerCreditReceiptsAndBuildHistory() public view {
         handler.checkAccounting();
     }
