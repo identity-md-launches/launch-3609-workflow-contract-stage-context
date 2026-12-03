@@ -323,6 +323,55 @@
   },
   {
     "type": "function",
+    "name": "contributeTo",
+    "inputs": [
+      {
+        "name": "wish",
+        "type": "string",
+        "internalType": "string"
+      },
+      {
+        "name": "amount",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "maxPrice",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "roundId",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "wishCount",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "omit",
+        "type": "uint256[]",
+        "internalType": "uint256[]"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "tokenId",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "sent",
+        "type": "bool",
+        "internalType": "bool"
+      }
+    ],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
     "name": "contributorOf",
     "inputs": [
       {
@@ -1583,6 +1632,31 @@
     "anonymous": false
   },
   {
+    "type": "event",
+    "name": "WishOmitted",
+    "inputs": [
+      {
+        "name": "round",
+        "type": "uint256",
+        "indexed": true,
+        "internalType": "uint256"
+      },
+      {
+        "name": "tokenId",
+        "type": "uint256",
+        "indexed": true,
+        "internalType": "uint256"
+      },
+      {
+        "name": "by",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      }
+    ],
+    "anonymous": false
+  },
+  {
     "type": "error",
     "name": "ActionNotSold",
     "inputs": [
@@ -1640,6 +1714,22 @@
     "type": "error",
     "name": "BadResultDocument",
     "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "BatchChanged",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "CannotOmit",
+    "inputs": [
+      {
+        "name": "tokenId",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ]
   },
   {
     "type": "error",
@@ -1893,6 +1983,11 @@
   {
     "type": "error",
     "name": "NothingToRecover",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "OmitNeedsFullPrice",
     "inputs": []
   },
   {

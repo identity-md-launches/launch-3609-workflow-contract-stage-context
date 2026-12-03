@@ -14,8 +14,8 @@ Date: 2026-12-03. Reviewer: the builder of this release, working from the pinned
 | Kept byte for byte | eight of the nine source files, every upstream test, every upstream document |
 | Changed | one statement in `src/receipt/ReceiptArt.sol` (section 2) |
 | Compiler | solc 0.8.26, Cancun, optimizer 200 runs, `bytecode_hash = "none"`, no libraries |
-| `Changeme` runtime | 23,691 bytes (23,687 from the pinned source with the same settings) |
-| Tests | 232 pass: the pinned 216 unchanged, 16 added under `test/release/` |
+| `Changeme` runtime | 24,457 bytes after the two review fixes of section 8 (23,691 before them; 23,687 from the pinned source with the same settings) |
+| Tests | 244 pass: the pinned 216 (one rewritten, section 8), 28 added under `test/release/` |
 
 `docs/security/release.json` is the upstream gate's own record (its commit and its 23,728-byte measurement) and is kept as it was; the figures of this build are the ones in this table.
 
@@ -107,13 +107,26 @@ This narrows several of the README's post-deployment observations (pricing, paye
 ## 6. Checks run
 
 - `forge build`: passes with solc 0.8.26.
-- `forge test` with the verifier's fuzz seed (`0x6f1a…02ae`): 232 passed, 0 failed.
+- `forge test` with the verifier's fuzz seed (`0x6f1a…02ae`): 244 passed, 0 failed.
 - `forge fmt --check`: passes.
-- `forge build --sizes`: `Changeme` 23,691 runtime bytes, 23,795 init code bytes.
-- Slither 0.11.6: the six rejecting detectors report nothing.
+- `forge build --sizes`: `Changeme` 24,457 runtime bytes, 24,561 init code bytes.
+- Slither 0.11.6: the six rejecting detectors reported nothing on the tree before section 8. It was not available to re-run on the section 8 changes, which add no assembly, shift, `abi.encodePacked`, token pull from anyone but the caller, or storage pointer without an initial value.
 
 ## 7. Not done here
 
 - No deployment, transaction, signature or paid order.
 - No formal verification, and no fuzzing beyond the suite's 256 runs per fuzz test (5,000 for the differential check in section 2).
 - The website is a later step of the release and was not reviewed.
+
+## 8. Second review round: two fixes
+
+An independent review of the accepted tree, by other contributors, reported one high and one medium finding and two low ones. Both of the first two reproduced and are fixed in `src/Changeme.sol`; section 4's "nothing found here needs a behaviour change" no longer stands for these two.
+
+| Id | Severity | Finding | Answer |
+| --- | --- | --- | --- |
+| batch-r1 | high, fixed | A 0.1 IMD wish the Intake refuses, planted in the open round, is sent with the next payer's money: the request is refused whole and the price is not refunded. Reproduced with the reviewer's test (victim pays 0.5, loses 0.4, round skipped). | `contributeTo` binds a contribution to the round and receipt count the payer was shown (`BatchChanged()` otherwise) and lets a payer of the whole live quote leave named wishes out. `refund` and `_spendCredit` skip a wish left out, so its credit is never spent on a build without it and returns only to its payer. With the bound call the reviewer's test ends with nothing spent; with the planted receipt in `omit` it ends with the payer's wish built. `test/release/ReviewFixes.t.sol`, nine tests. |
+| recovery-r4 | medium, fixed | A success proven late became the pool's parent again after a recovery candidate had been sent after it; `dispatch()` then spent a batch's credit on a continuation the plane refuses if the candidate left a newer job. Reproduced (`head()` mode 1, pool down by 0.5 IMD). | `_head()` returns `Continue` for a proven success only if no candidate is newer than it, else `Unknown`, as `recovery-r3` already did after a refusal. The pinned test that expected one pooled send here was rewritten. Three tests in `ReviewFixes.t.sol`, one in `RecoveryControl.t.sol`. |
+| seal-count | low, not changed | The 50-receipt seal counts cancelled receipts, so a round can be sealed far below the price. | Reproduces; no IMD is at risk (credit stays refundable, `fundShortfall` still sends the round). Left as pinned: the workflow allows behaviour changes for high and medium findings only, and a bound on receipts per round is needed for loop gas, so the same setup stays reachable at a proportionally higher cost. |
+| art-pin | low, not changed | `ReceiptArt.sol` is not the pinned bytes. | Section 2. Restoring the pinned line was tried and the verifier's static analysis rejected the build on it again. |
+
+What remains after batch-r1 is in the README under "Review fixes": forwarded IMD cannot be returned; the unbound `contribute` is kept; a part-price joiner shares the risk of wishes added later; a refused batch is still skipped or retried whole (a retry that leaves wishes out did not fit the code size limit). These are for the requester to accept before deployment. The second-round fixes themselves have not had a further independent review at the time of writing.

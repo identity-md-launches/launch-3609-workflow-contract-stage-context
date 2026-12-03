@@ -15,8 +15,9 @@ bytecode_hash = "none"
 runs = 256
 
 # The files below are the pinned source and tests of commit
-# 79e5349250c3fcdcefc1457fc1d795ed56dec2ff. They are kept byte for byte (see README, "This
-# release"), so the formatter must not rewrite them. Files added by this release are formatted.
+# 79e5349250c3fcdcefc1457fc1d795ed56dec2ff. They are kept byte for byte except where README,
+# "This release", lists a change, so the formatter must not rewrite them. Files added by this
+# release are formatted.
 [fmt]
 ignore = [
     "src/**/*.sol",

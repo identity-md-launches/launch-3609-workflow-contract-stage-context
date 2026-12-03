@@ -94,7 +94,9 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     struct Credit {
         uint256 remaining;
         uint256 refundableAt; // earliest refund; fixed at contribution time and never extended
-        bool cancelled; // a refund before Built excludes this wish from every later request
+        // A refund before Built, or a whole-quote payer leaving it out (batch-r1), excludes this wish
+        // from every later request. Credit of a left-out wish stays refundable to its payer.
+        bool cancelled;
     }
 
     // ------------------------------------------------------------------ errors
@@ -124,6 +126,12 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     error RefundNotReady(uint256 tokenId, uint256 readyAt);
     error NoCredit(uint256 tokenId);
     error RefundFailed();
+    /// @dev batch-r1: the open round or its receipt count is not what the payer bound.
+    error BatchChanged();
+    /// @dev batch-r1: the receipt is not a live wish of the open round.
+    error CannotOmit(uint256 tokenId);
+    /// @dev batch-r1: only a contribution that alone covers the quote may leave wishes out.
+    error OmitNeedsFullPrice();
 
     // ------------------------------------------------------------------ events
 
@@ -158,6 +166,8 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     event ContributionRefunded(
         uint256 indexed round, uint256 indexed tokenId, address indexed contributor, uint256 amount, bool cancelled
     );
+    /// @notice batch-r1: `by`, paying a whole quote alone, left this wish out of the round's requests.
+    event WishOmitted(uint256 indexed round, uint256 indexed tokenId, address indexed by);
 
     // ------------------------------------------------------------------ state
 
@@ -192,7 +202,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
     mapping(uint256 => Round) private _rounds;
     mapping(uint256 => Credit) public creditOf;
     mapping(uint256 => uint256) private _cancelledWishes;
-    /// @dev Sum of `creditOf(t).remaining` over the round's receipts (funding-r3).
+    /// @dev Sum of `creditOf(t).remaining` over the round's receipts that are not cancelled (funding-r3).
     mapping(uint256 => uint256) private _roundCredit;
     mapping(uint256 => Attempt) private _attempts;
     mapping(uint256 => uint256) private _versionAttempt;
@@ -231,16 +241,43 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         nonReentrant
         returns (uint256 tokenId, bool sent)
     {
+        return _contribute(wish, amount, maxPrice);
+    }
+
+    /// @notice batch-r1: `contribute`, bound to the batch the payer was shown. Reverts `BatchChanged`
+    /// unless the open round is `roundId` and holds exactly `wishCount` receipts (cancelled ones
+    /// included), so the wishes this payment is pooled with are the ones read before signing: a
+    /// round's receipts are append-only and a wish never changes. One request carries the whole
+    /// batch, and the Intake refuses, without a refund, a request holding a wish it does not allow.
+    /// @param omit Receipts of that round to leave out of its requests for good. Allowed only when
+    /// `amount` alone covers the live quote: whoever pays for the whole build may decline to carry a
+    /// wish. A left-out wish stays archived, reads `cancelled`, and its unspent credit stays
+    /// refundable to its payer on the usual terms.
+    function contributeTo(
+        string calldata wish,
+        uint256 amount,
+        uint256 maxPrice,
+        uint256 roundId,
+        uint256 wishCount,
+        uint256[] calldata omit
+    ) external nonReentrant returns (uint256 tokenId, bool sent) {
+        if (roundId != openRound || wishCount != _rounds[roundId].wishCount) {
+            revert BatchChanged();
+        }
+        if (omit.length != 0) {
+            if (amount < _admissionPrice()) revert OmitNeedsFullPrice();
+            _omit(roundId, omit);
+        }
+        return _contribute(wish, amount, maxPrice);
+    }
+
+    function _contribute(string calldata wish, uint256 amount, uint256 maxPrice)
+        private
+        returns (uint256 tokenId, bool sent)
+    {
         WishOrders.validateWish(wish);
         if (amount < MIN_ENTRY) revert AmountBelowMinimum(amount, MIN_ENTRY);
-        // Admission must not take money for an action that is not currently sold. An unknown
-        // head before the first version can recover through either open or continue: check both.
-        (HeadMode mode,) = _head();
-        uint256 price = _requirePrice(mode == HeadMode.Open ? IntakeBinding.JOB_OPEN : IntakeBinding.JOB_CONTINUE);
-        if (mode == HeadMode.Unknown && versionCount == 0) {
-            uint256 openPrice = _requirePrice(IntakeBinding.JOB_OPEN);
-            if (openPrice > price) price = openPrice;
-        }
+        uint256 price = _admissionPrice();
         uint256 roundId = openRound;
         Round storage r = _rounds[roundId];
 
@@ -284,10 +321,13 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         amount = c.remaining;
         if (amount == 0) revert NoCredit(tokenId);
         c.remaining = 0;
-        _roundCredit[receipt.round] -= amount;
-        if (_rounds[receipt.round].state != RoundState.Built) {
-            c.cancelled = true;
-            ++_cancelledWishes[receipt.round];
+        // batch-r1: a wish already left out is out of the round's credit and its cancelled count.
+        if (!c.cancelled) {
+            _roundCredit[receipt.round] -= amount;
+            if (_rounds[receipt.round].state != RoundState.Built) {
+                c.cancelled = true;
+                ++_cancelledWishes[receipt.round];
+            }
         }
         openPool -= amount;
         totalRefunded += amount;
@@ -629,6 +669,7 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         bool share = funds - amount >= creditOf[end - 1].remaining;
         for (; amount != 0 && t < end; ++t) {
             Credit storage c = creditOf[t];
+            if (c.cancelled) continue; // batch-r1: a left-out wish keeps its credit for its payer
             uint256 rem = c.remaining;
             uint256 take = share ? rem * amount / funds : (rem < amount ? rem : amount);
             // take <= rem and take <= amount <= funds; funds stays the sum of the credits not yet visited.
@@ -686,6 +727,23 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         emit RoundSent(roundId, id, requestId, continuation, parent, price, sponsor);
     }
 
+    /// @dev batch-r1: only reached from a contribution that covers the whole quote alone. Credit is
+    /// untouched and leaves the round's spendable sum; `refund` returns it as before.
+    function _omit(uint256 roundId, uint256[] calldata omit) private {
+        for (uint256 i; i < omit.length;) {
+            uint256 tokenId = omit[i];
+            unchecked {
+                ++i;
+            }
+            Credit storage c = creditOf[tokenId];
+            if (_receipts[tokenId].round != roundId || c.cancelled) revert CannotOmit(tokenId);
+            c.cancelled = true;
+            _roundCredit[roundId] -= c.remaining;
+            emit WishOmitted(roundId, tokenId, msg.sender);
+        }
+        _cancelledWishes[roundId] += omit.length;
+    }
+
     function _closeActive(uint256 active) private {
         Attempt storage a = _attempts[active];
         if (a.status == AttemptStatus.Pending) {
@@ -701,16 +759,23 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
         if (block.timestamp < readyAt) revert NotRecoverableYet(active, readyAt);
     }
 
-    /// @dev Derived from headAttempt (canonical builds are serialized); unknown while candidates run, and
-    /// after a refused continuation if any candidate was ever sent.
+    /// @dev Derived from headAttempt (canonical builds are serialized); unknown while candidates run,
+    /// after a refused continuation if any candidate was ever sent, and after a proven success if a
+    /// candidate was sent later than it.
     function _head() private view returns (HeadMode mode, string memory parent) {
         if (recoveringRound != 0) return (HeadMode.Unknown, "");
         uint256 last = headAttempt;
         if (last == 0) return (HeadMode.Open, "");
         Attempt storage a = _attempts[last];
         if (a.status == AttemptStatus.Succeeded) {
-            if (bytes(a.jobId).length != 0) return (HeadMode.Continue, a.jobId);
-            if (block.timestamp < uint256(a.settledAt) + RECOVERY_DELAY) return (HeadMode.NeedsProof, "");
+            if (bytes(a.jobId).length != 0) {
+                // recovery-r4: a candidate sent after this attempt (one that failed, lost or never reported,
+                // while this success was proven late) may have left a newer job. As for a refusal below,
+                // the pool is not spent on a parent that may be superseded: the head is unknown.
+                if (newestCandidate <= last) return (HeadMode.Continue, a.jobId);
+            } else if (block.timestamp < uint256(a.settledAt) + RECOVERY_DELAY) {
+                return (HeadMode.NeedsProof, "");
+            }
         }
         if (a.status == AttemptStatus.Refused && a.parentProven) {
             // Admission refused: no job was created, so the head is what this attempt named.
@@ -720,6 +785,18 @@ contract Changeme is ChangeReceipt, IIntakeReceiver {
             if (newestCandidate == 0) return (HeadMode.Continue, a.parentJobId);
         }
         return (HeadMode.Unknown, "");
+    }
+
+    /// @dev The quote a contribution is admitted against (moved out of `contribute` unchanged).
+    /// Admission must not take money for an action that is not currently sold. An unknown
+    /// head before the first version can recover through either open or continue: check both.
+    function _admissionPrice() private view returns (uint256 price) {
+        (HeadMode mode,) = _head();
+        price = _requirePrice(mode == HeadMode.Open ? IntakeBinding.JOB_OPEN : IntakeBinding.JOB_CONTINUE);
+        if (mode == HeadMode.Unknown && versionCount == 0) {
+            uint256 openPrice = _requirePrice(IntakeBinding.JOB_OPEN);
+            if (openPrice > price) price = openPrice;
+        }
     }
 
     function _livePrice(bytes32 action) private view returns (bool ok, uint256 price) {

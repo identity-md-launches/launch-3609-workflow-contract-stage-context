@@ -233,7 +233,10 @@ contract RecoveryControlTest is LifecycleFixture {
         expectHead(Changeme.HeadMode.Continue, JOB2);
     }
 
-    // recovery-r3: an old success proven while its round recovers is not reused after a refusal.
+    // recovery-r3 as tightened by recovery-r4 (this release's review): an old success proven while its
+    // round recovers is not reused at all once a candidate was sent after it. The pinned test let the
+    // pool pay one continuation from JOB1 here and only stopped a second; the candidate may have left a
+    // newer job, so that one pooled quote was at risk too.
     function testLateProofDuringRecoveryCannotLoopOnRefusedParent() public {
         contribute(ALICE, "add a sky", PRICE, true);
         success(site.attempt(1).requestId, document(JOB1));
@@ -247,15 +250,19 @@ contract RecoveryControlTest is LifecycleFixture {
         vm.warp(block.timestamp + 1 days);
         site.skip(); // review-l1: commits without sending
         require(site.activeAttempt() == 0, "skip sent");
-        require(site.dispatch(), "dispatch did not resume"); // one pooled send from the proven JOB1
+        expectHead(Changeme.HeadMode.Unknown, ""); // candidate 2 is newer than the proven attempt 1
+        uint256 pool = site.openPool();
+        uint256 spent = site.totalSpent();
+        require(!site.dispatch(), "pool resumed from a parent that may be superseded");
+        require(site.openPool() == pool && site.totalSpent() == spent, "pool spent");
+        uint256 retried = candidate(SPONSOR, JOB1); // parent is required and sponsor-funded
+        require(site.recoveringRound() == site.attempt(retried).round && retried == 3, "candidate recovery");
+        success(site.attempt(retried).requestId, document(JOB3));
+        site.proveJob(retried, document(JOB3)); // the newest candidate won: the head is known again
         uint256 next = site.activeAttempt();
-        require(site.attempt(next).parentProven, "pool did not resume");
+        require(next == 4 && site.attempt(next).parentProven, "pool did not resume from the new head");
+        same(site.attempt(next).parentJobId, JOB3);
         order(CONTINUE, PRICE);
-        failure(site.attempt(next).requestId, 1);
-        expectHead(Changeme.HeadMode.Unknown, "");
-        vm.warp(block.timestamp + 1 days);
-        uint256 retried = candidate(SPONSOR, JOB2); // parent is required and sponsor-funded
-        require(site.recoveringRound() == site.attempt(next).round && retried == next + 1, "candidate recovery");
     }
 
     string internal constant NEVER = "77777777-7777-7777-7777-777777777777";
