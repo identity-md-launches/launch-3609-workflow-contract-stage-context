@@ -1,0 +1,33 @@
+[profile.default]
+src = "src"
+test = "test"
+out = "out"
+cache_path = "cache"
+libs = []
+solc = "0.8.26"
+solc_version = "0.8.26"
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 200
+bytecode_hash = "none"
+
+[fuzz]
+runs = 256
+
+# The files below are the pinned source and tests of commit
+# 79e5349250c3fcdcefc1457fc1d795ed56dec2ff. They are kept byte for byte (see README, "This
+# release"), so the formatter must not rewrite them. Files added by this release are formatted.
+[fmt]
+ignore = [
+    "src/**/*.sol",
+    "test/ChangeReceipt.t.sol",
+    "test/Changeme.t.sol",
+    "test/IntakeBinding.t.sol",
+    "test/Size.t.sol",
+    "test/WishOrders.t.sol",
+    "test/doubles/**/*.sol",
+    "test/funding/**/*.sol",
+    "test/lifecycle/**/*.sol",
+    "test/queue/**/*.sol",
+    "test/security/**/*.sol",
+]
